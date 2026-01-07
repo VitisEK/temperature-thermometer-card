@@ -62,8 +62,10 @@
 type: custom:temperature-thermometer-card
 entity: sensor.outdoor_temperature
 title: Outdoor Temperature
+```
 
-With min/max table (daily/monthly/yearly)
+### With min/max table (daily/monthly/yearly)
+```yaml
 type: custom:temperature-thermometer-card
 entity: sensor.outdoor_temperature
 title: Outdoor Temperature
@@ -72,36 +74,43 @@ sections:
   - daily
   - monthly
   - yearly
+```
 
-Place value below the thermometer
+### Place value below the thermometer
+```yaml
 type: custom:temperature-thermometer-card
 entity: sensor.outdoor_temperature
 title: Outdoor Temperature
 value_position: below
+```
 
-Custom thermometer scale
+### Custom thermometer scale
+```yaml
 type: custom:temperature-thermometer-card
 entity: sensor.outdoor_temperature
 title: Outdoor Temperature
 scale_min: -30
 scale_max: 50
 
-Static fill color (no spectrum)
 type: custom:temperature-thermometer-card
 entity: sensor.outdoor_temperature
 title: Outdoor Temperature
 color_mode: static
 theme_colors:
   fill: "#ff0000"
+```
 
-Spectrum with custom optimum
+### Spectrum with custom optimum
+```yaml
 type: custom:temperature-thermometer-card
 entity: sensor.outdoor_temperature
 title: Outdoor Temperature
 optimum: 22
 color_mode: spectrum
+```
 
-Font sizes
+### Font sizes
+```yaml
 type: custom:temperature-thermometer-card
 entity: sensor.outdoor_temperature
 title: Outdoor Temperature
@@ -109,49 +118,77 @@ font_sizes:
   value_rem: 1.8
   table_rem: 1.0
   title_rem: 1.0
+```
 
-Debug banner
+### Debug banner
+```yaml
 type: custom:temperature-thermometer-card
 entity: sensor.outdoor_temperature
 title: Outdoor Temperature
 debug_banner: true
+```
 
-Configuration
-Required
-Key	Type	Description
-entity	string	Entity whose state is a numeric temperature (typically sensor.*).
-Optional
-Key	Type	Default	Description
-title	string	Temperature	Card header/title.
-unit	string	auto	Overrides the unit (otherwise uses unit_of_measurement).
-precision	number	1	Number of decimal places for displayed values.
-show_table	boolean	true	Show/hide the min/max table.
-sections	array	['daily','monthly','yearly']	Which rows to display in the table (order matters).
-stats_interval	number	300	Refresh interval (seconds) for min/max calculations.
-debug_banner	boolean	false	Shows a small banner with version + entity (top-right).
-font_sizes	object	{ value_rem:1.6, table_rem:1.0, title_rem:1.0 }	Font sizes in rem.
-value_position	string	left	Value placement: left or below.
-scale_min	number	-20	Minimum value for thermometer scale.
-scale_max	number	40	Maximum value for thermometer scale.
-optimum	number	20	“Optimum” point for the spectrum (yellow at this temperature).
-color_mode	string	spectrum	spectrum or static (uses theme_colors.fill).
-theme_colors	object	{}	Optional color overrides.
-font_sizes
+## Configuration
+
+### Required
+
+| Key | Type | Description |
+|---|---|---|
+| `entity` | string | Entity whose state is a numeric temperature (typically `sensor.*`). |
+
+### Optional
+
+| Key | Type | Default | Description |
+|---|---:|---:|---|
+| `title` | string | `Temperature` | Card header/title. |
+| `unit` | string | auto | Overrides the unit (otherwise uses `unit_of_measurement`). |
+| `precision` | number | `1` | Number of decimal places for displayed values. |
+| `show_table` | boolean | `true` | Show/hide the min/max table. |
+| `sections` | array | `['daily','monthly','yearly']` | Which rows to display in the table (order matters). |
+| `stats_interval` | number | `300` | Refresh interval (seconds) for min/max calculations. |
+| `debug_banner` | boolean | `false` | Shows a small banner with version + entity (top-right). |
+| `font_sizes` | object | `{ value_rem:1.6, table_rem:1.0, title_rem:1.0 }` | Font sizes in `rem`. |
+| `value_position` | string | `left` | Value placement: `left` or `below`. |
+| `scale_min` | number | `-20` | Minimum value for thermometer scale. |
+| `scale_max` | number | `40` | Maximum value for thermometer scale. |
+| `optimum` | number | `20` | “Optimum” point for the spectrum (yellow at this temperature). |
+| `color_mode` | string | `spectrum` | `spectrum` or `static` (uses `theme_colors.fill`). |
+| `theme_colors` | object | `{}` | Optional color overrides. |
+
+### `font_sizes`
+
+Font sizes are in `rem`.
+
+```yaml
 font_sizes:
   value_rem: 1.6
   table_rem: 1.0
   title_rem: 1.0
+```
 
-theme_colors
+### `theme_colors`
+
+Optional color overrides.
 
 Supported keys:
-
-tube: overrides thermometer tube stroke color
-
-fill: used only when color_mode: static
+- `tube`: thermometer tube stroke color
+- `fill`: thermometer “mercury” fill color (used only when `color_mode: static`)
 
 Example:
 
+```yaml
+theme_colors:
+  tube: "var(--secondary-text-color)"
+  fill: "#ff0000"
+```
+
+Supported keys:
+- `tube`
+- `fill`
+
+Example:
+
+```yaml
 type: custom:temperature-thermometer-card
 entity: sensor.outdoor_temperature
 title: Outdoor Temperature
@@ -159,96 +196,73 @@ color_mode: static
 theme_colors:
   tube: "var(--secondary-text-color)"
   fill: "#ff0000"
+```
+## How min/max is computed
 
-How min/max is computed
+The card uses a **hybrid approach**:
 
-The card uses a hybrid approach:
-
-Daily (today)
-
+### Daily (today)
 Uses short-term History (REST API) for better precision during the day:
 
-Endpoint: history/period/<start>?filter_entity_id=<entity>&end_time=<end>&minimal_response=1&no_attributes=1
+- Endpoint: `history/period/<start>?filter_entity_id=<entity>&end_time=<end>&minimal_response=1&no_attributes=1`
 
-Monthly / Yearly (month-to-date, year-to-date)
+### Monthly / Yearly (month-to-date, year-to-date)
+Uses **Long Term Statistics** via WebSocket to avoid history retention limits (common history is only ~10 days):
 
-Uses Long Term Statistics via WebSocket to avoid history retention limits (common history is only ~10 days):
+- WebSocket: `recorder/statistics_during_period`
+- `period`: `hour`
+- `types`: `min`, `max`
 
-WebSocket: recorder/statistics_during_period
+> Note: For LTS to work, the entity must have Recorder statistics available (typical for numeric `sensor` entities).
 
-period: hour
+## Troubleshooting
 
-types: min, max
-
-Note: For LTS to work, the entity must have Recorder statistics available (typical for numeric sensor entities).
-
-Troubleshooting
-Monthly/Yearly min/max show —
-
+### Monthly/Yearly min/max show `—`
 This usually means no Long Term Statistics are available for your entity.
 
 Check:
+1. **Developer Tools → Statistics**: verify the entity appears and has data.
+2. Ensure the entity state is numeric (not `unknown` / `unavailable`).
+3. Make sure Recorder is enabled and keeping statistics (default HA setup typically does).
 
-Developer Tools → Statistics: verify the entity appears and has data.
-
-Ensure the entity state is numeric (not unknown / unavailable).
-
-Make sure Recorder is enabled and keeping statistics (default HA setup typically does).
-
-Daily min/max show —
-
+### Daily min/max show `—`
 Possible causes:
+- The entity produced no numeric states today (e.g., `unknown`/`unavailable`)
+- The history endpoint returned an empty series (retention, or the entity was created recently)
 
-The entity produced no numeric states today (e.g., unknown/unavailable)
+### I see an error message in the card
+The card surfaces fetch errors in the UI. Open the browser console for details:
+- In HA web: open DevTools console
+- Look for logs starting with `[TT-Card]`
 
-The history endpoint returned an empty series (retention or entity was created recently)
+### Colors don’t look right
+- If `color_mode: static`, ensure you set `theme_colors.fill`.
+- If using `spectrum`, ensure `scale_min < scale_max`, and set `optimum` within that range for best results.
 
-I see an error message in the card
+### Value is not updating
+- Verify the `entity` exists and updates in HA.
+- If your sensor updates rarely, the UI will only change when HA receives a new state.
 
-The card surfaces fetch errors in the UI. Open browser console for details:
+## Versioning
 
-In HA web: open DevTools console
+Current version: **2.2.0**
 
-Look for logs starting with [TT-Card]
+Key changes in **2.2.0**:
+- Fixed month/year min/max using **Long Term Statistics (LTS)**
+- Added:
+  - `debug_banner`
+  - `font_sizes`
+  - `scale_min` / `scale_max`
+  - `value_position`
+  - spectrum optimum control (`optimum`, default 20 °C)
 
-Colors don’t look right
+---
 
-If color_mode: static, ensure you set theme_colors.fill.
+## License
 
-If using spectrum, ensure scale_min < scale_max, and set optimum within that range for best results.
+---
 
-Value is not updating
+## Notes
 
-Verify the entity exists and updates in HA.
-
-If you use extremely slow sensors, your front-end may appear static, but the card updates whenever HA pushes state changes.
-
-Versioning
-
-Current version: 2.2.0
-
-Key changes in 2.2.0:
-
-Fixed month/year min/max using Long Term Statistics (LTS)
-
-Added:
-
-debug_banner
-
-font_sizes
-
-scale_min / scale_max
-
-value_position
-
-spectrum optimum control (optimum, default 20 °C)
-
-License
-
-Add your preferred license (e.g. MIT) in LICENSE.
-
-Notes
-
-The card expects the entity state to be numeric (parseable as Number(state)).
-
-For best monthly/yearly results, use entities that participate in Recorder statistics.
+- The card expects the entity state to be numeric (parseable as `Number(state)`).
+- For best monthly/yearly results, use entities that participate in Recorder statistics.
