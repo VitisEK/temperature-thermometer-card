@@ -1,5 +1,7 @@
 # Temperature Thermometer Card (Lovelace)
 
+![Example](images/example.png)
+
 `temperature-thermometer-card` is a custom Lovelace card for Home Assistant that displays the current temperature as an SVG thermometer and (optionally) a min/max table for **today / month-to-date / year-to-date**.
 
 - ✅ **Framework-free**: Pure `HTMLElement` + `SVG` (no Lit/React), safe for the HA mobile app.
@@ -7,6 +9,7 @@
 - ✅ “Mercury” **spectrum color** with configurable optimum (default **20 °C**).
 - ✅ Configurable thermometer scale (`scale_min` / `scale_max`).
 - ✅ Optional debug banner.
+
 
 ---
 
