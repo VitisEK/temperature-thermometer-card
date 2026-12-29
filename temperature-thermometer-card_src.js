@@ -1,26 +1,46 @@
-/*
-  temperature-thermometer-card.js — SVG build (Fixed for LTS)
-  Version: 2.2.0
-  ---------------------------------------------------------------
-  Pure HTMLElement + SVG, safe for HA mobile app.
-  Fix:
-    - Uses Long Term Statistics (LTS) for Monthly/Yearly data
-  New:
-    - debug_banner (boolean)
-    - font_sizes: { value_rem, table_rem, title_rem }
-    - scale_min / scale_max (default -20 / 40)
-    - value_position: 'left' | 'below' (default 'left')
-    - spectrum color of mercury with configurable optimum (default 20°C)
-*/
+/* SPDX-License-Identifier: GPL-3.0-only */
+
+import { createNumberFormatter, homeAssistantLanguage, localize } from './localize.js';
+import manifest from './package.json' with { type: 'json' };
 
 (function(){
   'use strict';
   var CARD_TAG = 'temperature-thermometer-card';
+  var STAT_SECTIONS = ['daily', 'monthly', 'yearly'];
+  var DAY_MS = 24 * 60 * 60 * 1000;
+  var nextClipId = 0;
   if (window.__TT_CARD_VER) { try { console.info('[TT-Card] Replacing previous version', window.__TT_CARD_VER); } catch(_){} }
-  window.__TT_CARD_VER = '2.2.0';
+  window.__TT_CARD_VER = manifest.version;
 
-  function has(obj, path) { var cur=obj; for (var i=0;i<path.length;i++){ if(!cur||!(path[i] in cur)) return false; cur=cur[path[i]]; } return true; }
-  function get(obj, path, defVal) { var cur=obj; for (var i=0;i<path.length;i++){ if(!cur||!(path[i] in cur)) return defVal; cur=cur[path[i]]; } return cur; }
+  function numberOr(value, fallback) {
+    if (typeof value !== 'number' && (typeof value !== 'string' || !value.trim())) return fallback;
+    var number = Number(value);
+    return Number.isFinite(number) ? number : fallback;
+  }
+  function recorderExtrema(points) {
+    var min = Infinity, max = -Infinity;
+    for (var point of points) {
+      min = Math.min(min, numberOr(point.min, Infinity));
+      max = Math.max(max, numberOr(point.max, -Infinity));
+    }
+    return { min, max };
+  }
+  function usesRecorder(start, end) {
+    return end.getTime() - start.getTime() > 2 * DAY_MS;
+  }
+  function isMidnight(date) {
+    return date.getHours() === 0 && date.getMinutes() === 0;
+  }
+  function usesLocalTimeZone(hass) {
+    try {
+      var timeZone = hass.config?.time_zone;
+      return !!timeZone && new Intl.DateTimeFormat(undefined, { timeZone }).resolvedOptions().timeZone ===
+        new Intl.DateTimeFormat().resolvedOptions().timeZone;
+    } catch (error) {
+      if (error instanceof RangeError) return false;
+      throw error;
+    }
+  }
   function clamp01(x){ return x<0?0:(x>1?1:x); }
   function lerp(a,b,t){ return a+(b-a)*t; }
   function lerpColor(c1,c2,t){ // colors as [r,g,b]
@@ -49,16 +69,22 @@
   }
 
   class TemperatureThermometerCard extends HTMLElement {
-    constructor(){ super(); this._config=null; this._hass=null; this._stats=null; this._lastFetch=0; }
+    constructor(){
+      super();
+      this._stats = {};
+      this._statsKey = null;
+      this._statsRequest = null;
+      this._lastFetch = 0;
+    }
 
     static getConfigElement(){ try { return document.createElement('temperature-thermometer-card-editor'); } catch(e) { return document.createElement('div'); } }
-    static getStubConfig(hass, entities){ var guess=(entities&&entities.find(function(e){return e.indexOf('sensor.')===0;}))||'sensor.example_temperature'; return { entity: guess, title: 'Temperature' }; }
+    static getStubConfig(hass, entities){ var guess=(entities&&entities.find(function(e){return e.indexOf('sensor.')===0;}))||'sensor.example_temperature'; return { entity: guess }; }
 
     setConfig(config){
-      if (!config || !config.entity) throw new Error('Required: entity');
+      if (!config || !config.entity) throw new Error(localize(homeAssistantLanguage(this._hass), 'error.entityRequired'));
       var defaults={
-        title:'Temperature', unit:undefined, precision:1, show_table:true,
-        sections:['daily','monthly','yearly'], stats_interval:300, theme_colors:{},
+        unit:undefined, precision:1, show_table:true,
+        sections:STAT_SECTIONS, stats_interval:300, theme_colors:{},
         debug_banner:false,
         font_sizes:{ value_rem:1.6, table_rem:1.0, title_rem:1.0 },
         value_position:'left',
@@ -69,243 +95,393 @@
       var fs = Object.assign({}, defaults.font_sizes, (config.font_sizes||{}));
       var merged = Object.assign({}, defaults, config);
       merged.font_sizes = fs;
+      var sections = Array.isArray(config.sections) ? config.sections : STAT_SECTIONS;
+      merged.sections = Array.from(new Set(sections.filter(function(section){ return STAT_SECTIONS.includes(section); })));
+      merged.precision = Math.max(0, Math.min(100, Math.trunc(numberOr(merged.precision, defaults.precision))));
+      merged.stats_interval = numberOr(merged.stats_interval, defaults.stats_interval);
+      if (merged.stats_interval <= 0) merged.stats_interval = defaults.stats_interval;
+      merged.scale_min = numberOr(merged.scale_min, defaults.scale_min);
+      merged.scale_max = numberOr(merged.scale_max, defaults.scale_max);
+      if (merged.scale_max <= merged.scale_min) {
+        merged.scale_min = defaults.scale_min;
+        merged.scale_max = defaults.scale_max;
+      }
+      merged.optimum = numberOr(merged.optimum, defaults.optimum);
       this._config = merged;
       if (!this._card) this._build();
       this._applyStatic();
-      if (this._hass) this._update();
+      this._update();
     }
 
-    set hass(hass){ this._hass=hass; if (!this._card) this._build(); this._update(); }
+    set hass(hass){ this._hass=hass; this._update(); }
+    connectedCallback(){ this._update(); }
+    disconnectedCallback(){ this._statsRequest = null; }
     getCardSize(){ return 5; }
 
     _build(){
       var card = document.createElement('ha-card');
       var css = document.createElement('style');
       var cssParts = [];
-      cssParts.push('.wrap{display:grid;grid-template-columns:auto auto 1fr;gap:16px;align-items:center;padding:12px 16px 16px;}');
-      cssParts.push('.thermo{display:flex;flex-direction:column;align-items:center;}');
-      cssParts.push('.svg{width:60px;height:180px;}');
-      cssParts.push('.value{font-weight:700;text-align:right;white-space:nowrap;}');
-      cssParts.push('.table{width:100%;}');
-      cssParts.push('.head,.row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;padding:6px 0;align-items:center;}');
-      cssParts.push('.head{font-weight:600;opacity:.8;border-bottom:1px solid var(--divider-color);}');
-      cssParts.push('.row .max{color:var(--error-color);font-weight:600;}');
-      cssParts.push('.row .min{color:var(--primary-color);font-weight:600;}');
-      cssParts.push('.err{color:var(--error-color);padding:0 16px 12px;}');
-      cssParts.push('.banner{position:absolute;top:6px;right:8px;font-size:.70rem;opacity:.6;}');
+      cssParts.push('.ttc-wrap{display:flex;flex-wrap:wrap;gap:16px;align-items:center;padding:12px 16px 16px;}');
+      cssParts.push('.ttc-reading{display:flex;align-items:center;gap:12px;max-width:100%;}');
+      cssParts.push('.ttc-reading[data-position="below"]{flex-direction:column-reverse;}');
+      cssParts.push('.ttc-reading[data-position="below"] .ttc-value{text-align:center;}');
+      cssParts.push('.ttc-reading svg{width:60px;height:180px;flex-shrink:0;}');
+      cssParts.push('.ttc-value{font-weight:700;overflow-wrap:anywhere;min-width:0;}');
+      cssParts.push('.ttc-statistics{flex:1 1 11rem;min-width:0;}');
+      cssParts.push('.ttc-statistics table{width:100%;border-collapse:collapse;table-layout:fixed;overflow-wrap:anywhere;}');
+      cssParts.push('.ttc-statistics th,.ttc-statistics td{padding:6px 4px;text-align:start;}');
+      cssParts.push('.ttc-statistics thead{border-bottom:1px solid var(--divider-color);}');
+      cssParts.push('.ttc-statistics tbody th{font-weight:400;}');
+      cssParts.push('.ttc-max{color:var(--error-color);font-weight:600;}');
+      cssParts.push('.ttc-min{color:var(--primary-color);font-weight:600;}');
+      cssParts.push('.ttc-error{color:var(--error-color);padding-block-start:6px;}');
+      cssParts.push('.ttc-banner{position:absolute;top:6px;inset-inline-end:8px;font-size:.70rem;opacity:.6;}');
       css.textContent = cssParts.join('\n');
 
-      var wrap = document.createElement('div'); wrap.className='wrap';
+      var wrap = document.createElement('div'); wrap.className='ttc-wrap';
+      var reading = document.createElement('div'); reading.className='ttc-reading';
 
       // Value (left column)
-      var valueBox = document.createElement('div'); valueBox.className='value'; valueBox.textContent='—';
+      var valueBox = document.createElement('div'); valueBox.className='ttc-value'; valueBox.textContent='—';
 
       // SVG thermometer (middle column)
-      var thermo = document.createElement('div'); thermo.className='thermo';
       var svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
-      svg.setAttribute('class','svg'); svg.setAttribute('viewBox','0 0 60 180'); svg.setAttribute('preserveAspectRatio','xMidYMid meet');
+      svg.setAttribute('aria-hidden','true'); svg.setAttribute('viewBox','0 0 60 180'); svg.setAttribute('preserveAspectRatio','xMidYMid meet');
       var defs = document.createElementNS(svg.namespaceURI,'defs');
-      var clip = document.createElementNS(svg.namespaceURI,'clipPath'); clip.setAttribute('id','ttc-clip');
+      var clipId = 'ttc-clip-' + (++nextClipId);
+      var clip = document.createElementNS(svg.namespaceURI,'clipPath'); clip.setAttribute('id',clipId);
       var clipRect = document.createElementNS(svg.namespaceURI,'rect'); clipRect.setAttribute('x','20'); clipRect.setAttribute('y','8'); clipRect.setAttribute('width','20'); clipRect.setAttribute('height','140'); clipRect.setAttribute('rx','10'); clipRect.setAttribute('ry','10');
       clip.appendChild(clipRect); defs.appendChild(clip); svg.appendChild(defs);
-      var tube = document.createElementNS(svg.namespaceURI,'rect'); tube.setAttribute('x','20'); tube.setAttribute('y','8'); tube.setAttribute('width','20'); tube.setAttribute('height','140'); tube.setAttribute('rx','10'); tube.setAttribute('ry','10'); tube.setAttribute('fill','white'); tube.setAttribute('stroke','var(--secondary-text-color)'); tube.setAttribute('stroke-width','3'); svg.appendChild(tube);
-      var g = document.createElementNS(svg.namespaceURI,'g'); g.setAttribute('clip-path','url(#ttc-clip)');
+      var tube = document.createElementNS(svg.namespaceURI,'rect'); tube.setAttribute('x','20'); tube.setAttribute('y','8'); tube.setAttribute('width','20'); tube.setAttribute('height','140'); tube.setAttribute('rx','10'); tube.setAttribute('ry','10'); tube.setAttribute('fill','var(--card-background-color, white)'); tube.setAttribute('stroke','var(--secondary-text-color)'); tube.setAttribute('stroke-width','3'); svg.appendChild(tube);
+      var g = document.createElementNS(svg.namespaceURI,'g'); g.setAttribute('clip-path','url(#' + clipId + ')');
       var fill = document.createElementNS(svg.namespaceURI,'rect'); fill.setAttribute('class','fill'); fill.setAttribute('x','21'); fill.setAttribute('y','148'); fill.setAttribute('width','18'); fill.setAttribute('height','0'); fill.setAttribute('fill','var(--accent-color)'); g.appendChild(fill); svg.appendChild(g);
-      var bulb = document.createElementNS(svg.namespaceURI,'circle'); bulb.setAttribute('cx','30'); bulb.setAttribute('cy','158'); bulb.setAttribute('r','18'); bulb.setAttribute('fill','var(--error-color)'); bulb.setAttribute('stroke','white'); bulb.setAttribute('stroke-width','3'); svg.appendChild(bulb);
-      thermo.appendChild(svg);
-
+      var bulb = document.createElementNS(svg.namespaceURI,'circle'); bulb.setAttribute('cx','30'); bulb.setAttribute('cy','158'); bulb.setAttribute('r','18'); bulb.setAttribute('fill','var(--error-color)'); bulb.setAttribute('stroke','var(--card-background-color, white)'); bulb.setAttribute('stroke-width','3'); svg.appendChild(bulb);
       // Right: table + error
       var right = document.createElement('div');
-      right.innerHTML = '<div class="table">' +
-        '<div class="head"><div></div><div>Max</div><div>Min</div></div>' +
-        '<div class="body"></div>' +
-        '</div>' +
-        '<div class="err" style="display:none"></div>';
+      right.className = 'ttc-statistics';
+      right.innerHTML = '<table><thead><tr><th scope="col"></th><th scope="col"></th>' +
+        '<th scope="col"></th></tr></thead><tbody></tbody></table>' +
+        '<div class="ttc-error" role="status" hidden></div>';
 
       // Banner
-      var banner = document.createElement('div'); banner.className='banner'; banner.style.display='none'; banner.textContent='';
+      var banner = document.createElement('div'); banner.className='ttc-banner'; banner.hidden=true;
 
-      wrap.appendChild(valueBox); wrap.appendChild(thermo); wrap.appendChild(right);
+      reading.append(valueBox, svg);
+      wrap.append(reading, right);
       card.appendChild(css); card.appendChild(wrap); card.appendChild(banner);
 
       this._card = card;
-      this._valueEl = valueBox; this._fillEl = fill; this._tubeEl = tube; this._errEl = right.querySelector('.err'); this._tbody = right.querySelector('.body'); this._banner = banner;
+      this._reading = reading;
+      this._statistics = right;
+      this._valueEl = valueBox; this._fillEl = fill; this._tubeEl = tube; this._bulbEl = bulb;
+      this._errEl = right.querySelector('.ttc-error');
+      this._table = right.querySelector('table');
+      this._headers = this._table.querySelectorAll('thead th');
+      this._tbody = right.querySelector('tbody');
+      this._banner = banner;
       this.appendChild(card);
     }
 
     _applyStatic(){
-      try { this._card.setAttribute('header', this._config.title||''); } catch(_){ }
-      var fs = this._config.font_sizes || { value_rem:1.6, table_rem:1.0, title_rem:1.0 };
-      this._valueEl.style.fontSize = (fs.value_rem||1.6)+'rem';
-      this._tbody.parentElement.style.fontSize = (fs.table_rem||1.0)+'rem';
-      if ((this._config.value_position||'left') !== 'left'){
-        this._card.querySelector('.wrap').style.gridTemplateColumns = 'auto 1fr';
-        var thermoIndex = 1;
-        var wrap = this._card.querySelector('.wrap');
-        wrap.removeChild(this._valueEl);
-        wrap.insertBefore(this._valueEl, wrap.children[thermoIndex+1]);
-        this._valueEl.style.textAlign = 'center';
-      }
+      var fs = this._config.font_sizes;
+      this._valueEl.style.fontSize = numberOr(fs.value_rem, 1.6) + 'rem';
+      this._statistics.style.fontSize = numberOr(fs.table_rem, 1) + 'rem';
+      this._card.style.setProperty('--ha-card-header-font-size', numberOr(fs.title_rem, 1) + 'rem');
+      this._reading.dataset.position = this._config.value_position === 'below' ? 'below' : 'left';
+      this._statistics.hidden = !this._config.show_table || this._config.sections.length === 0;
       var colors = this._config.theme_colors || {};
-      if (colors.tube) this._tubeEl.setAttribute('stroke', colors.tube);
-      if (this._config.debug_banner){
-        this._banner.style.display='';
-        this._banner.textContent = 'TT-Card '+(window.__TT_CARD_VER||'')+' • '+(this._config.entity||'');
-      } else {
-        this._banner.style.display='none';
-      }
+      this._tubeEl.setAttribute('stroke', colors.tube || 'var(--secondary-text-color)');
+      this._banner.hidden = !this._config.debug_banner;
     }
 
-    async _update(){
-      if (!this._hass || !this._config) return;
+    _renderLabels(language){
+      if (this._labelConfig === this._config && this._labelLanguage === language) return;
+      this._labelConfig = this._config;
+      this._labelLanguage = language;
+
+      var title = this._config.title === undefined ? localize(language, 'card.title') : this._config.title;
+      this._card.setAttribute('lang', language);
+      this._card.setAttribute('header', title || '');
+      this._banner.textContent = localize(language, 'card.debug', {
+        version: window.__TT_CARD_VER,
+        entity: this._config.entity,
+      });
+      this._table.setAttribute('aria-label', localize(language, 'table.caption'));
+      this._headers[0].textContent = localize(language, 'table.period');
+      this._headers[1].textContent = localize(language, 'table.max');
+      this._headers[1].title = localize(language, 'table.maxHint');
+      this._headers[1].setAttribute('aria-label', this._headers[1].title);
+      this._headers[2].textContent = localize(language, 'table.min');
+      this._headers[2].title = localize(language, 'table.minHint');
+      this._headers[2].setAttribute('aria-label', this._headers[2].title);
+    }
+
+    _update(skipRefresh){
+      if (!this._config) return;
+      var language = homeAssistantLanguage(this._hass);
+      this._renderLabels(language);
+      if (!this._hass) return;
+      var numberFormat = this._hass.locale?.number_format;
+      var precision = this._config.precision;
+      if (this._numberLanguage !== language || this._numberFormat !== numberFormat || this._numberPrecision !== precision) {
+        this._numberFormatter = createNumberFormatter(language, numberFormat, precision);
+        this._numberLanguage = language;
+        this._numberFormat = numberFormat;
+        this._numberPrecision = precision;
+      }
       var entId = this._config.entity;
-      var st = has(this._hass,['states',entId]) ? this._hass.states[entId] : null;
-      var val = st ? Number(st.state) : NaN;
-      var unit = (this._config.unit!==undefined) ? this._config.unit : (st && st.attributes && st.attributes.unit_of_measurement ? st.attributes.unit_of_measurement : '');
-      this._valueEl.textContent = (isNaN(val)?'—':this._format(val)) + ' ' + unit;
-
-      var minT = Number(this._config.scale_min); if (isNaN(minT)) minT = -20;
-      var maxT = Number(this._config.scale_max); if (isNaN(maxT)) maxT = 40;
-      if (maxT <= minT) maxT = minT + 1;
-      var tclamped = isNaN(val) ? (minT+maxT)/2 : Math.max(minT, Math.min(maxT, val));
-      var pct = (tclamped - minT)/(maxT - minT);
-      var TUBE_TOP=8, TUBE_H=140; var fillH = TUBE_H*pct, fillY = (TUBE_TOP+TUBE_H)-fillH;
-      this._fillEl.setAttribute('y', String(fillY)); this._fillEl.setAttribute('height', String(fillH));
-
-      var colors = this._config.theme_colors || {};
-      if (this._config.color_mode === 'static' && colors.fill){
-        this._fillEl.setAttribute('fill', colors.fill);
-      } else {
-        var opt = Number(this._config.optimum); if (isNaN(opt)) opt = 20;
-        var col = spectrumColor(tclamped, minT, maxT, opt);
-        this._fillEl.setAttribute('fill', col);
-      }
-
-      var interval = (this._config.stats_interval||300)*1000;
-      if (!this._stats || !this._lastFetch || (Date.now()-this._lastFetch)>interval){
-        try { await this._fetchAllStats(); this._renderTable(unit); this._hideErr(); }
-        catch(e){ console.error(e); this._showErr(e&&e.message?e.message:String(e)); }
-      }
+      var st = this._hass.states?.[entId];
+      var val = numberOr(st?.state, null);
+      var unit = this._config.unit ?? st?.attributes?.unit_of_measurement ?? '';
+      this._renderReading(val, unit, language);
+      this._updateStats(entId, skipRefresh);
+      if (!this._statistics.hidden) this._renderTable(unit, language);
     }
 
-    _format(v){ var p=(this._config.precision!==undefined?this._config.precision:1); return Number(v).toFixed(p); }
+    _renderReading(value, unit, language){
+      var text = value === null ? localize(language, 'card.unavailable') : this._format(value, unit);
+      if (this._valueEl.textContent !== text) this._valueEl.textContent = text;
 
-    async _fetchAllStats(){
-      var now=new Date();
-      // Daily: start of today
-      var d0=new Date(now.getFullYear(),now.getMonth(),now.getDate());
-      // Monthly: start of month
-      var d1=new Date(now.getFullYear(),now.getMonth(),1);
-      // Yearly: start of year
-      var d2=new Date(now.getFullYear(),0,1);
+      // The config object changes only when settings change.
+      if (this._readingConfig === this._config && this._readingValue === value) return;
+      this._readingConfig = this._config;
+      this._readingValue = value;
+      var min = this._config.scale_min;
+      var max = this._config.scale_max;
+      var clamped = value === null ? min : Math.max(min, Math.min(max, value));
+      var height = 140 * ((clamped - min) / (max - min));
+      this._fillEl.setAttribute('y', String(148 - height));
+      this._fillEl.setAttribute('height', String(height));
+      this._bulbEl.setAttribute('fill', value === null ? 'var(--disabled-text-color)' : 'var(--error-color)');
 
-      var r = await Promise.all([
-        this._fetchMinMax(d0, now), // Daily
-        this._fetchMinMax(d1, now), // Monthly
-        this._fetchMinMax(d2, now)  // Yearly
-      ]);
-      this._stats = { daily:r[0], monthly:r[1], yearly:r[2] };
-      this._lastFetch=Date.now();
+      var customFill = this._config.color_mode === 'static' && this._config.theme_colors?.fill;
+      this._fillEl.setAttribute('fill', customFill || spectrumColor(clamped, min, max, this._config.optimum));
     }
 
-    // Hybrid fetcher: Uses short-term history for recent days, and Long Term Stats (LTS) for older data
-    async _fetchMinMax(start, end){
-      var ent = this._config.entity;
-      // If start date is older than 48 hours, use Long Term Statistics (WebSocket)
-      // Standard history usually only keeps ~10 days, so querying Year/Month requires LTS.
-      var isLongTerm = (Date.now() - start.getTime()) > (48 * 60 * 60 * 1000);
+    _format(value, unit){
+      if (!Number.isFinite(value)) return '—';
+      var formatted = this._numberFormatter(value);
+      return unit ? formatted + ' ' + unit : formatted;
+    }
 
-      if (isLongTerm) {
-        try {
-          // We use 'hour' period to get decent granularity for min/max aggregation
-          var stats = await this._hass.callWS({
-            type: 'recorder/statistics_during_period',
-            start_time: start.toISOString(),
-            end_time: end.toISOString(),
-            statistic_ids: [ent],
-            period: 'hour',
-            types: ['min', 'max']
-          });
-          var data = stats[ent];
-          if (!data || data.length === 0) return { min: undefined, max: undefined };
+    _updateStats(entity, skipRefresh){
+      var sections = this._statistics.hidden ? [] : this._config.sections;
+      var now = new Date();
+      var year = now.getFullYear();
+      var month = now.getMonth();
+      var starts = {
+        daily: new Date(year, month, now.getDate()),
+        monthly: new Date(year, month, 1),
+        yearly: new Date(year, 0, 1)
+      };
+      var key = sections.length ? JSON.stringify([entity, STAT_SECTIONS.filter(function(section){
+        return sections.includes(section);
+      }).map(function(section){ return [section, starts[section].getTime()]; })]) : null;
+      if (key !== this._statsKey) {
+        this._statsKey = key;
+        this._statsRequest = null;
+        this._stats = {};
+        this._statsFailed = false;
+        this._lastFetch = 0;
+      }
+      if (skipRefresh || !this.isConnected || key === null || this._statsRequest) return;
 
-          var min = Infinity, max = -Infinity;
-          for (var i=0; i<data.length; i++){
-            var s = data[i];
-            if (s.min !== null && s.min < min) min = s.min;
-            if (s.max !== null && s.max > max) max = s.max;
-          }
-          return {
-            min: (min === Infinity ? undefined : min),
-            max: (max === -Infinity ? undefined : max)
-          };
-        } catch(e) {
-            console.warn('[TT-Card] LTS fetch failed, falling back/empty', e);
-            return { min: undefined, max: undefined };
+      var interval = this._config.stats_interval;
+      if (this._statsFailed) interval = Math.min(interval, 30);
+      if (this._lastFetch && now.getTime() - this._lastFetch < interval * 1000) return;
+      var request = {};
+      this._statsRequest = request;
+      this._refreshStats(request, this._hass, entity, sections, starts, now);
+    }
+
+    async _refreshStats(request, hass, entity, sections, starts, now){
+      var recorderStarts = sections.map((section) => starts[section]).filter((start) => usesRecorder(start, now));
+      var requests = this._recorderRequests(hass, entity, recorderStarts, starts.daily, now);
+      var results = await Promise.allSettled(sections.map((section) => {
+        var start = starts[section];
+        var timestamp = start.getTime();
+        if (!requests.has(timestamp)) requests.set(timestamp, this._fetchHistoryExtrema(hass, entity, start, now));
+        return requests.get(timestamp);
+      }));
+      if (this._statsRequest !== request) return;
+
+      var stats = { ...this._stats };
+      var failed = false;
+      results.forEach(function(result, index){
+        var section = sections[index];
+        if (result.status === 'fulfilled') {
+          stats[section] = result.value;
+        } else {
+          failed = true;
+          console.warn('[TT-Card] Failed to load ' + section + ' statistics', result.reason);
         }
-      } else {
-        // Short term history (REST API) - more precise for "Today"
-        var path='history/period/'+start.toISOString()+'?filter_entity_id='+encodeURIComponent(ent)+'&end_time='+encodeURIComponent(end.toISOString())+'&minimal_response=1&no_attributes=1';
-        var data = await this._hass.callApi('GET', path);
-        var series = (data && data[0]) ? data[0] : [];
-        var min=Infinity, max=-Infinity, v;
-        for (var i=0;i<series.length;i++){
-            v=Number(series[i].state);
-            if(!isNaN(v)){ if(v<min) min=v; if(v>max) max=v; }
-        }
-        if (min===Infinity) min=undefined; if (max===-Infinity) max=undefined;
-        return { min:min, max:max };
+      });
+      this._stats = stats;
+      this._statsFailed = failed;
+      this._lastFetch = Date.now();
+      this._statsRequest = null;
+      this._update(true);
+    }
+
+    _recorderRequests(hass, entity, starts, today, end){
+      var ranges = Array.from(new Map(starts.map((start) => [start.getTime(), start])).values());
+      if (!ranges.length) return new Map();
+      var first = new Date(Math.min(...ranges.map((start) => start.getTime())));
+      var hourly = (start) => this._fetchRecorderRows(hass, entity, start, end, 'hour').then(recorderExtrema);
+
+      // Recorder expands day queries to whole days in the server's time zone.
+      // Keep short ranges and uncertain day boundaries on the exact hourly path.
+      if (today - first < 7 * DAY_MS || !isMidnight(today) ||
+          !ranges.every(isMidnight) || !usesLocalTimeZone(hass)) {
+        return new Map(ranges.map((start) => [start.getTime(), hourly(start)]));
       }
+
+      // An end time inside yesterday keeps today's bucket out of the day query.
+      var yesterdayEnd = new Date(today.getTime() - 1);
+      var dayRows = this._fetchRecorderRows(hass, entity, first, yesterdayEnd, 'day');
+      var todayExtrema = end > today ? hourly(today) : Promise.resolve(recorderExtrema([]));
+      var summary = Promise.all([dayRows, todayExtrema]).then(([days, tail]) => {
+        // Check the server's bucket bounds before using whole days for any range.
+        var usable = days.every((day) => Number.isFinite(day.start) && Number.isFinite(day.end) &&
+          day.start >= first.getTime() && day.start < day.end && day.end <= today.getTime() &&
+          ranges.every((start) => !(day.start < start.getTime() && day.end > start.getTime())));
+        return usable ? { days, tail } : null;
+      }).catch(() => null);
+
+      return new Map(ranges.map((start) => [start.getTime(), summary.then((result) => {
+        if (!result) return hourly(start);
+        var closedDays = recorderExtrema(result.days.filter((day) => day.start >= start.getTime()));
+        return {
+          min: Math.min(closedDays.min, result.tail.min),
+          max: Math.max(closedDays.max, result.tail.max)
+        };
+      })]));
     }
 
-    _renderTable(unit){
-      var body=this._tbody; if(!body) return; body.innerHTML='';
-      var order=this._config.sections||['daily','monthly','yearly'];
-      var labels=this._labels();
-      for(var i=0;i<order.length;i++){
-        var key=order[i]; var s=this._stats?this._stats[key]:null; if(!s) continue;
-        var row=document.createElement('div'); row.className='row';
-        row.innerHTML='<div>'+(labels[key]||key)+'</div><div class="max">'+(s.max!==undefined?this._format(s.max):'—')+' '+unit+'</div><div class="min">'+(s.min!==undefined?this._format(s.min):'—')+' '+unit+'</div>';
-        body.appendChild(row);
+    async _fetchRecorderRows(hass, entity, start, end, period){
+      var stats = await hass.callWS({
+        type: 'recorder/statistics_during_period',
+        start_time: start.toISOString(),
+        end_time: end.toISOString(),
+        statistic_ids: [entity],
+        period,
+        types: ['min', 'max']
+      });
+      return stats?.[entity] ?? [];
+    }
+
+    async _fetchHistoryExtrema(hass, ent, start, end){
+      var path = 'history/period/' + start.toISOString() + '?filter_entity_id=' + encodeURIComponent(ent) +
+        '&end_time=' + encodeURIComponent(end.toISOString()) + '&minimal_response=1&no_attributes=1';
+      var history = await hass.callApi('GET', path);
+      var low = Infinity, high = -Infinity;
+      for (var entry of history?.[0] ?? []) {
+        var value = numberOr(entry.state, null);
+        if (value === null) continue;
+        low = Math.min(low, value);
+        high = Math.max(high, value);
       }
+      return { min: low, max: high };
     }
 
-    _labels(){
-      var lang=String(get(this._hass,['language'],'en')).toLowerCase();
-      var cs=(lang.indexOf('cs')===0);
-      return cs?{daily:'Denní',monthly:'Měsíční',yearly:'Roční'}:{daily:'Daily',monthly:'Monthly',yearly:'Yearly'};
-    }
+    _renderTable(unit, language){
+      var view = [this._config, this._stats, unit, language, this._numberFormatter];
+      if (this._tableView && view.every((value, index) => value === this._tableView[index])) return;
+      this._tableView = view;
 
-    _showErr(m){ if(!this._errEl) return; this._errEl.textContent=m||''; this._errEl.style.display=m?'':'none'; }
-    _hideErr(){ this._showErr(''); }
+      var rows = this._config.sections.map((section) => {
+        var stats = this._stats[section];
+        var row = document.createElement('tr');
+        var period = document.createElement('th');
+        period.scope = 'row';
+        period.textContent = localize(language, 'period.' + section);
+        var max = document.createElement('td');
+        max.className = 'ttc-max';
+        max.textContent = this._format(stats?.max, unit);
+        var min = document.createElement('td');
+        min.className = 'ttc-min';
+        min.textContent = this._format(stats?.min, unit);
+        row.append(period, max, min);
+        return row;
+      });
+      this._tbody.replaceChildren(...rows);
+      this._errEl.hidden = !this._statsFailed;
+      this._errEl.textContent = this._statsFailed ? localize(language, 'error.statistics') : '';
+    }
   }
 
   class TemperatureThermometerCardEditor extends HTMLElement {
-    constructor(){ super(); this._config={}; this._hass=null; this._root=null; this._form=null; }
-    setConfig(cfg){ this._config=Object.assign({},cfg||{}); this._render(); }
-    set hass(h){ this._hass=h; if(this._form) this._form.hass=h; }
-    _schema(){ return [
+    constructor(){ super(); this._config={}; this._hass=null; this._form=null; }
+    setConfig(cfg){
+      this._config = Object.assign({}, cfg || {});
+      if (!this._form) this._build();
+      this._form.data = this._config;
+    }
+    set hass(hass){
+      this._hass = hass;
+      if (this._form) {
+        this._form.hass = hass;
+        this._localizeForm();
+      }
+    }
+    _schema(language){ return [
       { name:'entity', selector:{ entity:{ domain:'sensor' } } },
       { name:'title', selector:{ text:{} } },
       { name:'unit', selector:{ text:{} } },
       { name:'precision', selector:{ number:{ min:0, max:3, mode:'box' } } },
       { name:'show_table', selector:{ boolean:{} } },
-      { name:'sections', selector:{ select:{ multiple:true, mode:'list', options:[ {value:'daily',label:'Daily'},{value:'monthly',label:'Monthly'},{value:'yearly',label:'Yearly'} ] } } },
+      { name:'sections', selector:{ select:{ multiple:true, mode:'list', options:STAT_SECTIONS.map((value) => ({
+        value, label: localize(language, 'period.' + value)
+      })) } } },
       { name:'stats_interval', selector:{ number:{ min:60, max:3600, step:60, mode:'slider' } } },
       { name:'font_sizes', selector:{ object:{} } },
-      { name:'value_position', selector:{ select:{ options:[ {value:'left',label:'Left of thermometer'}, {value:'below',label:'Below thermometer'} ] } } },
+      { name:'value_position', selector:{ select:{ options:['left', 'below'].map((value) => ({
+        value, label: localize(language, 'option.' + value)
+      })) } } },
       { name:'scale_min', selector:{ number:{ min:-100, max:100, mode:'box' } } },
       { name:'scale_max', selector:{ number:{ min:-100, max:100, mode:'box' } } },
       { name:'optimum', selector:{ number:{ min:-50, max:100, mode:'box' } } },
-      { name:'color_mode', selector:{ select:{ options:[ {value:'spectrum',label:'Spectrum'}, {value:'static',label:'Static (theme_colors.fill)'} ] } } },
+      { name:'color_mode', selector:{ select:{ options:['spectrum', 'static'].map((value) => ({
+        value, label: localize(language, 'option.' + value)
+      })) } } },
       { name:'theme_colors', selector:{ object:{} } },
       { name:'debug_banner', selector:{ boolean:{} } }
     ]; }
-    _render(){ if(!this._root){ this._root=this.attachShadow({mode:'open'}); } this._root.innerHTML=''; var form=document.createElement('ha-form'); form.hass=this._hass; form.data=this._config; form.schema=this._schema(); var self=this; form.addEventListener('value-changed', function(ev){ if(!ev.detail||!ev.detail.value) return; self._config=ev.detail.value; self.dispatchEvent(new CustomEvent('config-changed',{detail:{config:self._config}})); }); this._root.appendChild(form); }
+    _localizeForm(){
+      var language = homeAssistantLanguage(this._hass);
+      if (language === this._formLanguage) return;
+      this._formLanguage = language;
+      this._form.lang = language;
+      this._form.computeLabel = (field) => localize(language, 'editor.' + field.name);
+      this._form.computeHelper = (field) => localize(language, 'help.' + field.name) ?? '';
+      this._form.schema = this._schema(language);
+    }
+    _build(){
+      var root = this.attachShadow({mode:'open'});
+      this._form = document.createElement('ha-form');
+      this._form.hass = this._hass;
+      this._localizeForm();
+      this._form.addEventListener('value-changed', (event) => {
+        if (!event.detail?.value) return;
+        this._config = event.detail.value;
+        this.dispatchEvent(new CustomEvent('config-changed', {
+          detail: { config: this._config }, bubbles: true, composed: true
+        }));
+      });
+      root.appendChild(this._form);
+    }
   }
 
   try { if (!customElements.get(CARD_TAG)) customElements.define(CARD_TAG, TemperatureThermometerCard); } catch(e) { console.error('[TT-Card] Failed to define custom element:', e); }
   try { if (!customElements.get(CARD_TAG+'-editor')) customElements.define(CARD_TAG+'-editor', TemperatureThermometerCardEditor); } catch(e) { }
-  try { window.customCards = window.customCards || []; window.customCards.push({ type:CARD_TAG, name:'Thermometer (Min/Max)', description:'Thermometer with daily/monthly/yearly min & max.' }); } catch(_){ }
+  window.customCards = window.customCards || [];
+  if (Array.isArray(window.customCards) && !window.customCards.some((card) => card?.type === CARD_TAG)) {
+    window.customCards.push({
+      type: CARD_TAG,
+      get name(){ return localize(homeAssistantLanguage(), 'card.name'); },
+      get description(){ return localize(homeAssistantLanguage(), 'card.description'); },
+    });
+  }
   try { console.info('[TT-Card] Loaded', window.__TT_CARD_VER); } catch(_){ }
 })();
