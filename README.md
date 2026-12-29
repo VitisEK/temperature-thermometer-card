@@ -36,6 +36,30 @@
   - Month/Year use Long Term Statistics (WebSocket) to avoid history retention limits
 - **Editor support** (basic) using `ha-form`
 
+## Supported languages
+
+The card and visual editor follow the language selected in your Home Assistant profile. Open cards update when the language changes. Unsupported languages and missing translations fall back to English. Portuguese has separate catalogs for Portugal and Brazil.
+
+| Language | Code |
+|---|---|
+| English | `en` |
+| German | `de` |
+| Dutch | `nl` |
+| French | `fr` |
+| Spanish | `es` |
+| Italian | `it` |
+| Polish | `pl` |
+| Czech | `cs` |
+| Swedish | `sv` |
+| Portuguese | `pt` |
+| Brazilian Portuguese | `pt-BR` |
+| Norwegian Bokmål | `nb` |
+| Danish | `da` |
+| Finnish | `fi` |
+| Slovak | `sk` |
+
+Omit `title` to use the translated default. The card displays custom titles and units as entered and respects your Home Assistant number-format preference.
+
 ---
 
 ## Installation
@@ -150,7 +174,7 @@ debug_banner: true
 
 | Key | Type | Default | Description |
 |---|---:|---:|---|
-| `title` | string | `Temperature` | Card header/title. |
+| `title` | string | Localized “Temperature” | Card header/title. |
 | `unit` | string | auto | Overrides the unit (otherwise uses `unit_of_measurement`). |
 | `precision` | number | `1` | Number of decimal places for displayed values. |
 | `show_table` | boolean | `true` | Show/hide the min/max table. |
@@ -217,11 +241,12 @@ Uses short-term History (REST API) for better precision during the day:
 - Endpoint: `history/period/<start>?filter_entity_id=<entity>&end_time=<end>&minimal_response=1&no_attributes=1`
 
 ### Monthly / Yearly (month-to-date, year-to-date)
-Uses **Long Term Statistics** via WebSocket to avoid history retention limits (common history is only ~10 days):
+Uses **Long Term Statistics** via WebSocket for ranges older than 48 hours. Newer ranges use History.
 
 - WebSocket: `recorder/statistics_during_period`
-- `period`: `hour`
 - `types`: `min`, `max`
+
+When the browser and Home Assistant use the same time zone, longer Recorder ranges share one daily summary for completed days and one hourly query for the current day. The card uses hourly results for short Recorder ranges, different time zones, or when it cannot use the daily buckets for the requested boundaries.
 
 > Note: For LTS to work, the entity must have Recorder statistics available (typical for numeric `sensor` entities).
 
@@ -255,9 +280,18 @@ The card surfaces fetch errors in the UI. Open the browser console for details:
 
 ## Versioning
 
-Current version: **2.2.0**
+Current version: **2.3.0**
 
-Key changes in **2.2.0**:
+### 2.3.0
+
+- Localized the card and editor in 15 languages, with live switching and English fallback.
+- Reduced the data transferred for monthly and yearly statistics by sharing daily summaries and an hourly query for the current day.
+- Fixed duplicate statistics requests, stale results after changing the sensor, and requests for a hidden table.
+- Added accessible statistics headers and corrected the thermometer layout, unavailable state, and editor focus.
+- Added translation and regression checks to CI.
+
+### 2.2.0
+
 - Fixed month/year min/max using **Long Term Statistics (LTS)**
 - Added:
   - `debug_banner`
@@ -270,9 +304,23 @@ Key changes in **2.2.0**:
 
 ## License
 
+Licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
+
 ---
 
 ## Notes
 
 - The card expects the entity state to be numeric (parseable as `Number(state)`).
 - For best monthly/yearly results, use entities that participate in Recorder statistics.
+
+## Translation development
+
+Edit the JSON catalogs in [`translations/`](translations/). Each catalog uses the keys and placeholders defined in `en.json`. Build with Node.js 24 and commit the regenerated `temperature-thermometer-card.js`, which includes all catalogs for HACS and manual installations.
+
+```sh
+npm ci
+npm run check:translations
+npm run build
+npm run check:dist
+npm test
+```
